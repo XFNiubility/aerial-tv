@@ -40,17 +40,37 @@ import androidx.core.content.ContextCompat
 object Brightness {
     private const val XIAOMI_BACKLIGHT = "picture_backlight"
 
+    /**
+     * Where Xiaomi's own picture panel keeps the level on newer firmware. Redmi G Pro 27U
+     * (MiTV-MFFU1, Android 14, OS3) keeps picture_backlight at 100 and follows only this one, 0–100
+     * (issue #1752: the owner's panel moved it and backLightForNormal, and mirroring Aerial's write
+     * into it moved the backlight). MiTV-MFTR0 has both keys at the same level and follows
+     * picture_backlight, which does not copy itself into this one. So where it exists it is read,
+     * and both are written, as Xiaomi's panel leaves them.
+     */
+    private const val XIAOMI_PANEL_BACKLIGHT = "xiaomi_picture_backlight"
+
     // MiTV-MFTP0 keeps picture_backlight without following it: DeviceProfile.ignoresPictureBacklight.
 
     private fun usesXiaomiBacklight(context: Context) =
         !DeviceProfile.current(context).ignoresPictureBacklight &&
             Settings.Global.getString(context.contentResolver, XIAOMI_BACKLIGHT) != null
 
+    // TCL's Google TV firmware has no com.tcl.settings (its settings are com.android.tv.settings),
+    // yet TCL's picture library answers there: TCL Smart TV Pro G10_4K_GB (Realtek rtd6748,
+    // Android 12) has com.tcl.tv.display with TvBacklightManager, and without this the slider
+    // wrote Settings.System screen_brightness, which that panel ignores.
     private fun isTcl(context: Context) =
-        runCatching { context.packageManager.getPackageInfo("com.tcl.settings", 0) }.isSuccess
+        runCatching { context.packageManager.getPackageInfo("com.tcl.settings", 0) }.isSuccess ||
+            TclPq.backlight(context) != null
 
     private fun isXiaomi(context: Context) =
         runCatching { context.packageManager.getPackageInfo("com.xiaomi.mitv.settings", 0) }.isSuccess
+
+    // LeTV X3-50 (EUI, Android 5.0.1): its own settings app drives the backlight and Aerial
+    // cannot set it, so Control Center shows the picture settings row instead of a slider.
+    private fun isLetv(context: Context) =
+        runCatching { context.packageManager.getPackageInfo("com.stv.globalsetting", 0) }.isSuccess
 
     // Sony's own settings app, or Sony's name on a set with Dangbei's China firmware instead of it:
     // BRAVIA BF1 (mt5896, Android 12) drew the slider and the panel did not follow (issue #1355).
@@ -92,6 +112,8 @@ object Brightness {
     fun level(context: Context): Float? = level(context, probeSkyworth = true)
 
     private fun level(context: Context, probeSkyworth: Boolean): Float? {
+        // FengOS projectors: never read or write it (SystemProbe.hidesBrightness, issue #1668).
+        if (SystemProbe.hidesBrightness(context)) return null
         // Hisense laser: the light source's own level, which screen_brightness does not touch.
         HisenseLaserPanel.level(context)?.let { return it }
         // XGIMI: the real brightness is the DLP light-engine level; the system screen_brightness
@@ -109,6 +131,7 @@ object Brightness {
         return when {
             usesXiaomiBacklight(context) -> {
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED) return null
+                Settings.Global.getString(r, XIAOMI_PANEL_BACKLIGHT)?.toIntOrNull()?.let { return it.coerceIn(0, 100) / 100f }
                 Settings.Global.getInt(r, XIAOMI_BACKLIGHT, 50) / 100f
             }
             // The MiTV middleware is driven over its own binder and Aerial keeps the level in its own
@@ -117,10 +140,10 @@ object Brightness {
             // A Xiaomi TV where neither place works: open the TV's own backlight slider rather than
             // show one that changes nothing (issue #346).
             isXiaomi(context) -> null
-            // TCL, Sony, Hisense VIDAA and Skyworth/Coocaa drive the backlight through their own TV
-            // services and ignore the system setting; Control Center opens their picture panels.
-            // Before Android 6.0 WRITE_SETTINGS is granted at install.
-            isTcl(context) || isSony(context) || isVidaa(context) || SystemProbe.skyworthPicturePanel(context) ||
+            // TCL, Sony, Hisense VIDAA, LeTV and Skyworth/Coocaa drive the backlight through
+            // their own TV services and ignore the system setting; Control Center opens their
+            // picture panels. Before Android 6.0 WRITE_SETTINGS is granted at install.
+            isTcl(context) || isSony(context) || isVidaa(context) || isLetv(context) || SystemProbe.skyworthPicturePanel(context) ||
                 DeviceProfile.current(context).ignoresScreenBrightness ||
                 Build.VERSION.SDK_INT >= 23 && !Settings.System.canWrite(context) -> null
             else -> {
@@ -160,6 +183,7 @@ object Brightness {
      * the HAL class (see [SystemProbe.setXgimiBrightnessLevel]).
      */
     fun adjust(context: Context, direction: Int): Float? {
+        if (SystemProbe.hidesBrightness(context)) return null
         // Hisense laser: 11 notches of the TV's own level, not the 5% steps below — 5% would land
         // on the same notch twice and the row would seem to stick. The notch asked for is reported
         // rather than read back: the write goes through the picture service, so the row moves with
@@ -204,6 +228,7 @@ object Brightness {
             } else if (isTcl(context)) {
                 TclPicture.setBacklight(context, next)
             } else if (usesXiaomiBacklight(context)) {
+                if (Settings.Global.getString(r, XIAOMI_PANEL_BACKLIGHT) != null) Settings.Global.putInt(r, XIAOMI_PANEL_BACKLIGHT, next)
                 Settings.Global.putInt(r, XIAOMI_BACKLIGHT, next)
             } else {
                 // Reached only after the original native and picture-settings paths were ruled out.

@@ -56,18 +56,27 @@ private const val POLL_QUIET_MS = 400L
 
 sealed interface Overlay {
     data object None : Overlay
-    data class ControlCenter(val page: CcPage = CcPage.Main) : Overlay
+    data class ControlCenter(
+        val page: CcPage = CcPage.Main,
+        /** Return from Input settings to its row in the input list. */
+        val focusInputSettings: Boolean = false,
+        val focus: ControlCenterFocus = ControlCenterFocus.Default,
+    ) : Overlay
     /** [inFolder]: the menu was opened inside that folder, and closes back to it. */
     data class AppMenu(val key: String, val anchor: Rect, val inFolder: String? = null) : Overlay
     data class Folder(val id: String) : Overlay
     data object HiddenApps : Overlay
-    data object Wallpaper : Overlay
+    data class Wallpaper(val focus: WallpaperFocus = WallpaperFocus.Default) : Overlay
     data class Pin(val mode: PinMode, val onDone: () -> Unit) : Overlay
     /** Setting up Kids and Elders mode (Restricted), from Personalize. */
     data object Kids : Overlay
 }
 
 enum class CcPage { Main, Inputs, InputSettings, Update, Setup }
+
+enum class ControlCenterFocus { Default, Personalize }
+
+enum class WallpaperFocus { Default, HiddenApps }
 
 /**
  * Tiles a cold start reads whole before showing Home (two rows and a half, as many as can show);
@@ -571,11 +580,16 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
      * Android 9) fills its source list some 30 s after boot, after Aerial has loaded and while it
      * stays in front, so nothing re-probed it (PR #507, by Sakurasan, checked on that TV).
      */
-    fun refreshSources() {
+    fun refreshSources(again: Boolean = false) {
         viewModelScope.launch {
             val ctx = context
             val s = withContext(Dispatchers.Default) { SystemProbe.sources(ctx) }
-            if (s.isNotEmpty() && sources.isEmpty()) { sources = s; arrange() }
+            if (s.isEmpty()) return@launch
+            // [again]: the inputs page opening. The list is read at start and on package changes, so
+            // a cable pulled since stayed "connected" (XGIMI RS20 Pro Max, issue #1483). Only what
+            // the page shows is compared; Intent has no equality of its own.
+            fun shown(l: List<TvSource>) = l.map { listOf(it.id, it.label, it.connected, it.deviceName, it.hidden) }
+            if (sources.isEmpty() || again && shown(s) != shown(sources)) { sources = s; arrange() }
         }
     }
 
